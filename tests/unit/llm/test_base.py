@@ -2,6 +2,7 @@
 
 import pytest
 
+from kohakuterrarium.errors import EmptyLLMResponseError, LLMError
 from kohakuterrarium.llm.base import (
     BaseLLMProvider,
     ChatResponse,
@@ -12,7 +13,7 @@ from kohakuterrarium.llm.base import (
     fork_llm,
 )
 from kohakuterrarium.llm.message import Message
-from kohakuterrarium.llm.recovery.errors import ErrorClass
+from kohakuterrarium.llm.recovery.errors import ErrorClass, RetryPolicy
 from kohakuterrarium.llm.recovery.request_budget import (
     MAX_REQUEST_SHRINKS,
     RequestMeasure,
@@ -52,6 +53,40 @@ class _StubProvider(BaseLLMProvider):
 
 MESSAGES = [Message(role="user", content="x")]
 WIRE = [{"role": "user", "content": "x"}]
+
+
+class _TurnProvider(BaseLLMProvider):
+    extra_body = {"retry_empty_response": True}
+
+    def __init__(self, attempts, policy=None):
+        super().__init__(LLMConfig(model="m", retry_policy=policy or RetryPolicy(base_delay=0, jitter=0)))
+        self.attempts = list(attempts)
+        self.calls = 0
+        self.closed_attempts = 0
+
+    async def _stream_chat(self, messages, **kwargs):
+        attempt = self.attempts[self.calls]
+        self.calls += 1
+        try:
+            if "error" in attempt:
+                raise attempt["error"]
+            for chunk in attempt.get("chunks", []):
+                yield chunk
+            self._last_tool_calls = attempt.get("tool_calls", [])
+            self._last_assistant_parts = attempt.get("parts", [])
+            self._last_assistant_extra_fields = attempt.get("extra", {})
+        finally:
+            self.closed_attempts += 1
+
+    async def _complete_chat(self, messages, **kwargs):
+        attempt = self.attempts[self.calls]
+        self.calls += 1
+        return ChatResponse(
+            content="".join(attempt.get("chunks", [])),
+            finish_reason="stop",
+            usage={},
+            model="m",
+        )
 
 
 def test_a_tool_call_and_its_arguments():
@@ -280,6 +315,71 @@ class TestOversizeRecovery:
         fork = provider.fork()
         assert fork._last_request_measure is None
         assert fork.request_ceiling() is provider.request_ceiling()
+
+
+async def _collect(provider):
+    return [chunk async for chunk in provider.chat(WIRE)]
+
+
+class TestEmptyTurnRetry:
+    async def test_retry_is_opt_in(self):
+        provider = _TurnProvider([{}, {"chunks": ["late"]}])
+        provider.extra_body = {}
+        assert await _collect(provider) == []
+        assert provider.calls == 1
+
+    async def test_empty_stream_retries_until_text(self):
+        provider = _TurnProvider([{}, {}, {"chunks": ["ok"]}])
+        assert await _collect(provider) == ["ok"]
+        assert provider.calls == 3
+
+    async def test_whitespace_only_attempt_is_not_emitted(self):
+        provider = _TurnProvider([{"chunks": ["\n", "  "]}, {"chunks": ["ok"]}])
+        assert await _collect(provider) == ["ok"]
+
+    async def test_leading_whitespace_is_preserved_with_text(self):
+        provider = _TurnProvider([{"chunks": ["\n", "ok"]}])
+        assert await _collect(provider) == ["\n", "ok"]
+
+    async def test_tool_call_or_media_is_not_empty(self):
+        call = NativeToolCall("c1", "bash", "{}")
+        provider = _TurnProvider([{"tool_calls": [call]}])
+        assert await _collect(provider) == []
+        assert provider.last_tool_calls == [call]
+        provider = _TurnProvider([{"parts": [{"type": "image_url"}]}])
+        assert await _collect(provider) == []
+        assert provider.calls == 1
+
+    async def test_reasoning_only_attempt_retries(self):
+        provider = _TurnProvider(
+            [{"extra": {"reasoning_content": "thinking"}}, {"chunks": ["ok"]}]
+        )
+        assert await _collect(provider) == ["ok"]
+
+    async def test_exhausted_retries_raise(self):
+        provider = _TurnProvider([{}, {}], RetryPolicy(max_retries=1, base_delay=0, jitter=0))
+        with pytest.raises(EmptyLLMResponseError):
+            await _collect(provider)
+        assert provider.calls == 2
+        assert provider.closed_attempts == 2
+
+    async def test_retry_policy_can_disable_empty_retries(self):
+        policy = RetryPolicy(
+            max_retries=3,
+            base_delay=0,
+            jitter=0,
+            retry_classes=frozenset({ErrorClass.RATE_LIMIT}),
+        )
+        with pytest.raises(EmptyLLMResponseError):
+            await _collect(_TurnProvider([{}, {"chunks": ["late"]}], policy))
+
+    async def test_chat_complete_does_not_retry(self):
+        provider = _TurnProvider([{}, {"chunks": ["late"]}])
+        assert (await provider.chat_complete(WIRE)).content == ""
+        assert provider.calls == 1
+
+    def test_empty_response_error_is_an_llm_error(self):
+        assert issubclass(EmptyLLMResponseError, LLMError)
 
 
 class TestFork:

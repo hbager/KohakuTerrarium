@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Protocol, runtime_checkable
 
+from kohakuterrarium.errors import EmptyLLMResponseError
 from kohakuterrarium.llm.cache_lifetime import UNSTATED
 from kohakuterrarium.llm.endpoint import is_near
 from kohakuterrarium.llm.message import ADDED_TOOLS_KEY, Message
@@ -26,6 +27,7 @@ from kohakuterrarium.llm.recovery.errors import (
     LONGEST_RETRY_S,
     ErrorClass,
     RetryPolicy,
+    backoff_delay,
     complaint_of,
     drop_last_tool_round,
     hide_secret,
@@ -53,6 +55,8 @@ from kohakuterrarium.llm.stream.signs import tell_again
 from kohakuterrarium.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+EMPTY_RETRY_KNOB = "retry_empty_response"
 
 
 @dataclass
@@ -789,6 +793,104 @@ class BaseLLMProvider:
             if not answered:
                 self._begin_usage()
 
+    def _empty_retry_enabled(self) -> bool:
+        """Whether this provider retries successful streaming turns with no answer."""
+        extra = getattr(self, "extra_body", None)
+        return bool(isinstance(extra, dict) and extra.get(EMPTY_RETRY_KNOB))
+
+    def _reset_attempt_state(self) -> None:
+        """Clear result fields before each empty-response retry attempt."""
+        self._last_tool_calls = []
+        self._last_usage = {}
+        self._last_assistant_parts = []
+        self._last_assistant_extra_fields = {}
+
+    def _has_presentable_parts(self) -> bool:
+        """Whether the last attempt carried visible text or a non-text content part."""
+        for part in self.last_assistant_content_parts or ():
+            if isinstance(part, dict):
+                kind, text = part.get("type", ""), part.get("text", "")
+            else:
+                kind, text = getattr(part, "type", ""), getattr(part, "text", "")
+            if kind != "text" or str(text).strip():
+                return True
+        return False
+
+    def _is_empty_turn(self, content: str = "") -> bool:
+        """Whether an attempt produced no text, tool call, or presentable media."""
+        return not (
+            content.strip() or self._last_tool_calls or self._has_presentable_parts()
+        )
+
+    def _empty_retry_policy(self) -> RetryPolicy:
+        """Return the active provider retry policy, or the configured default."""
+        policy = getattr(self, "_retry_policy", None)
+        return policy if isinstance(policy, RetryPolicy) else RetryPolicy.from_value(
+            self.config.retry_policy
+        )
+
+    async def _wait_before_empty_retry(self, attempt: int) -> int:
+        """Back off for another empty attempt or raise after the retry budget."""
+        policy = self._empty_retry_policy()
+        if ErrorClass.TRANSIENT not in policy.retry_classes or attempt >= policy.max_retries:
+            raise EmptyLLMResponseError(
+                f"{type(self).__name__} returned an empty response after {attempt + 1} attempt(s)"
+            )
+        attempt += 1
+        delay = backoff_delay(attempt, policy)
+        logger.warning(
+            "provider_empty_response_retry",
+            attempt=attempt,
+            max_retries=policy.max_retries,
+            delay=delay,
+        )
+        await asyncio.sleep(delay)
+        return attempt
+
+    async def _stream_chat_with_empty_retry(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[ToolSchema] | None = None,
+        provider_native_tools: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[str]:
+        """Retry empty stream turns while holding whitespace until text appears."""
+        attempt = 0
+        while True:
+            self._reset_attempt_state()
+            pending: list[str] = []
+            saw_text = False
+            raw = self._stream_chat(
+                messages,
+                tools=tools,
+                provider_native_tools=provider_native_tools,
+                **kwargs,
+            )
+            try:
+                async for chunk in raw:
+                    if saw_text:
+                        yield chunk
+                        continue
+                    pending.append(chunk)
+                    if chunk and str(chunk).strip():
+                        saw_text = True
+                        pending_to_yield = pending
+                        pending = []
+                        for item in pending_to_yield:
+                            yield item
+            finally:
+                close = getattr(raw, "aclose", None)
+                if close is not None:
+                    await close()
+            if saw_text:
+                return
+            if not self._is_empty_turn():
+                for item in pending:
+                    yield item
+                return
+            attempt = await self._wait_before_empty_retry(attempt)
+
     async def _chat_chunks(
         self,
         normalized: list[dict[str, Any]],
@@ -804,7 +906,12 @@ class BaseLLMProvider:
         came = False
         while True:
             sent, offered = self._place_added_tools(normalized, tools)
-            provider_stream = self._stream_chat(
+            stream_call = (
+                self._stream_chat_with_empty_retry
+                if self._empty_retry_enabled()
+                else self._stream_chat
+            )
+            provider_stream = stream_call(
                 sent,
                 tools=offered,
                 provider_native_tools=provider_native_tools,

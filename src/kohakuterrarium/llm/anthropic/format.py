@@ -26,6 +26,7 @@ INTERNAL_EXTRA_KEYS = {
     "disable_prompt_caching",
     "prompt_cache_ttl",
     "request_max_bytes",
+    "retry_empty_response",
 }
 ADDED_TOOLS_BETA = "inline-tools-2026-09-15"
 ANTHROPIC_KNOWN_BODY_FIELDS = {
