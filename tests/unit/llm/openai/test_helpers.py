@@ -11,6 +11,7 @@ from kohakuterrarium.llm.openai.helpers import (
     delta_field_present,
     extract_usage,
     merge_reasoning_detail_stream,
+    normalize_assistant_tool_call_content,
     normalize_stateful_assistant_fields,
     pack_reasoning_fields,
 )
@@ -99,6 +100,26 @@ def test_reasoning_is_kept_also_when_it_was_sent_empty():
     assert pack_reasoning_fields(
         "", [], {}, include_text=True, include_details=True
     ) == {"reasoning_content": "", "reasoning_details": []}
+
+
+def test_empty_assistant_content_with_tool_calls_is_null_on_wire():
+    messages = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function"}],
+        }
+    ]
+    out = normalize_assistant_tool_call_content(messages)
+    assert out[0]["content"] is None
+    assert messages[0]["content"] == ""
+
+
+def test_a_nonempty_assistant_content_with_tool_calls_is_unchanged():
+    messages = [
+        {"role": "assistant", "content": "working", "tool_calls": [{"id": "c1"}]}
+    ]
+    assert normalize_assistant_tool_call_content(messages) is messages
 
 
 def test_a_field_one_answer_has_is_given_to_every_answer():

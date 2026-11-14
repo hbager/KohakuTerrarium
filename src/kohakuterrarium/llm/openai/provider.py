@@ -46,6 +46,7 @@ from kohakuterrarium.llm.openai.helpers import (
     merge_reasoning_detail_stream,
     move_tool_result_images,
     move_tool_result_recordings,
+    normalize_assistant_tool_call_content,
     normalize_stateful_assistant_fields,
     pack_reasoning_fields,
     restore_tool_call_extra,
@@ -432,6 +433,7 @@ class OpenAIProvider(SdkClientMixin, BaseLLMProvider):
         messages = strip_internal_message_fields(messages)
         messages = strip_kt_extras(messages, cache_marks=self._takes_cache_marks())
         messages = normalize_stateful_assistant_fields(messages)
+        messages = normalize_assistant_tool_call_content(messages)
         if self.api_dialect != "anthropic":
             return messages
         if self.extra_body.get("disable_prompt_caching"):
