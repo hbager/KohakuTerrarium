@@ -12,7 +12,9 @@ from uuid import uuid4
 
 from kohakuterrarium import __version__
 from kohakuterrarium.launcher.outside.proxies import proxy_for
+from kohakuterrarium.llm.catalog_endpoints import CATALOG_ENDPOINTS
 from kohakuterrarium.llm.dialect import resolve_api_dialect
+from kohakuterrarium.llm.http_headers import with_browser_user_agent
 from kohakuterrarium.llm.responses import ws_options
 from kohakuterrarium.llm.anthropic.cache import apply_anthropic_cache_markers
 from kohakuterrarium.llm.anthropic.models import claude_version
@@ -261,7 +263,7 @@ class OpenAIProvider(SdkClientMixin, BaseLLMProvider):
             base_url=self._base_url_input,
             timeout=self._patience(),
             max_retries=self._max_retries,
-            default_headers=self._extra_headers,
+            default_headers=with_browser_user_agent(self._extra_headers),
             http_client=sdk_client(
                 "openai", timeout=self._timeout, event_hooks=sign_hooks()
             ),
